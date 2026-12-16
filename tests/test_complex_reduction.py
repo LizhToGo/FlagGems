@@ -270,6 +270,32 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim):
     )
 
 
+@pytest.mark.parametrize(
+    "input_flag,out_flag",
+    [("neg", "neg"), ("both", "conj"), ("conj", "normal"), ("normal", "conj")],
+)
+def test_complex_sum_strided_view_input_and_out(input_flag, out_flag):
+    source = torch.tensor([[1 + 2j, 3 - 1j], [-2 + 1j, 1 + 0j]])
+    expected = _flag(source, input_flag).sum(1)
+    backing = torch.empty((2, 5), dtype=source.dtype, device=flag_gems.device)
+    backing[:, 1::2].copy_(source.to(flag_gems.device))
+    x = _flag(backing[:, 1::2], input_flag)
+    bank = torch.full_like(backing, -17 + 3j)
+    out = _flag(bank[:, 1], out_flag)
+    cpu = torch.empty_like(expected)
+    entries = ["sum_dim_out"]
+    if flag_gems.vendor_name == "kunlunxin":
+        entries.extend(["clone", "copy_"])
+    with utils.scoped_reduction_registration(*entries):
+        assert torch.ops.aten.sum.IntList_out(x, [1], False, out=out) is out
+        torch.ops.aten.sum.IntList_out(_flag(source, input_flag), [1], False, out=cpu)
+    utils.gems_assert_equal(cpu, expected)
+    physical = torch.full((2, 5), -17 + 3j, dtype=source.dtype)
+    physical[:, 1] = _flag(expected, out_flag)
+    utils.gems_assert_equal(bank.cpu(), physical)
+    utils.gems_assert_equal(backing[:, 1::2].cpu(), source)
+
+
 def test_complex_sum_out_resize_and_input_alias():
     source = torch.tensor([[1 + 2j, -3 + 1j], [2 - 1j, 4 + 0j]])
     expected = torch.sum(source, dim=1)

@@ -268,6 +268,59 @@ class GeneralOpRegistrar:
         for dispatch_key, dispatch_fn in dispatch_impls:
             self.lib.impl(key, dispatch_fn, dispatch_key)
 
+        if (
+            key in self._COMPLEX_REDUCTIONS
+            and self.device.vendor == common.vendors.KUNLUNXIN
+        ):
+            self._register_kunlun_reduction_views(key)
+
+    _COMPLEX_REDUCTIONS = {
+        "sum",
+        "sum.dim_IntList",
+        "sum.out",
+        "sum.IntList_out",
+        "mean",
+        "mean.dim",
+        "prod",
+        "prod.dim_int",
+    }
+
+    def _register_kunlun_reduction_views(self, key):
+        import torch
+
+        name, _, overload = key.partition(".")
+        op = getattr(getattr(torch.ops.aten, name), overload or "default")
+        device = self.device.name
+
+        def handler(native):
+            def dispatch(keys, inp, *args, **kwargs):
+                # Math-bit keys are global, including CPU and real reductions.
+                out = kwargs.get("out")
+                dtype = kwargs.get("dtype")
+                if (
+                    inp.device.type == device
+                    and inp.layout == torch.strided
+                    and (
+                        inp.is_complex()
+                        or (out is not None and out.is_complex())
+                        or (dtype is not None and dtype.is_complex)
+                    )
+                ):
+                    # The fallback clones lazy inputs and outputs before the
+                    # kernel. XPU can lose the sign here, and its registered
+                    # copy_ rejects complex tensors. complex_reduction handles
+                    # both bits directly on the original strided views.
+                    keys = keys.remove(torch._C.DispatchKey.Negative)
+                    keys = keys.remove(torch._C.DispatchKey.Conjugate)
+                    return op.redispatch(keys, inp, *args, **kwargs)
+                return native.call_boxed(keys, inp, *args, **kwargs)
+
+            return dispatch
+
+        for bit in ("Negative", "Conjugate"):
+            native = torch.library.get_kernel(op, bit)
+            self.lib.impl(key, handler(native), bit, with_keyset=True)
+
     def for_each(self):
         for key, func, extra_dispatch_keys in self.config:
             try:
